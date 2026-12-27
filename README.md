@@ -10,8 +10,9 @@ server it serves JSON-lines requests over stdin/stdout to the TypeScript Pi exte
 
 ## What it gives you
 
-- **Same tool surface as the old Hermes memory extension**: `memory_search`, `memory_add`,
-  `memory_replace`, `memory_remove`, `skill_manage`, `session_search`.
+- **Native Pi tools mirroring the upstream engine API**: `memory_search`, `memory_store`,
+  `memory_get`, `memory_update`, `memory_delete`, `memory_recent`, `memory_status`, plus
+  `skill_manage` and `session_search`.
 - **Memory policy injected automatically** (`before_agent_start`) with search-first rules, tags,
   and no arbitrary character limits, consolidation sweeps, warnings, or recovery backups.
 - Targets: `user`, `memory` (global), `project` (current repo), `failure` (categorized lessons:
@@ -60,10 +61,13 @@ Parses `§`-delimited entries (with `created=`, `project64=` metadata) from `USE
 
 | Tool | Purpose |
 |---|---|
-| `memory_search(query, project?, target?, category?, limit?)` | Hybrid keyword + semantic search |
-| `memory_add(target, content, category?, failure_reason?)` | Save one durable entry |
-| `memory_replace(target, old_text, content)` | Update the matching entry |
-| `memory_remove(target, old_text)` | Remove the matching entry |
+| `memory_search(query, k?, budget_tokens?, target?, project?, category?)` | Hybrid keyword + semantic search; token-budgeted snippets with note ids |
+| `memory_get(note_id)` | Full note content |
+| `memory_store(content, tags?, source?)` | Store a note (first line is the key line/search anchor) |
+| `memory_update(note_id, content?, tags?, source?)` | Update a note in place (re-embeds) |
+| `memory_delete(note_id)` | Delete a note |
+| `memory_recent(limit?)` | Recent notes (session-end backfill) |
+| `memory_status()` | Store statistics |
 | `skill_manage(action, ...)` | create / view / patch / update / edit / delete skills |
 | `session_search(query, project?, role?, limit?, snippetChars?)` | Search past session messages |
 

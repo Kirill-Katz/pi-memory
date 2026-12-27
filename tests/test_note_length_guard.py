@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-MODULE_PATH = Path(__file__).resolve().parents[1] / "memory_server.py"
+MODULE_PATH = Path(__file__).resolve().parents[1] / "engine" / "memory_engine.py"
 MAX_CHARS = 200
 SOFT_CHARS = 100
 

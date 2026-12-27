@@ -1,9 +1,4 @@
+node_modules/
 __pycache__/
-*.bak*
-*.db
-*.sqlite
-models/
-memory-install-report.md
-.venv*
-build/
-*.egg-info/
+*.pyc
+.venv/

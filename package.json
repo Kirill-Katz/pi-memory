@@ -1,0 +1,16 @@
+{
+  "name": "pi-memory",
+  "version": "0.1.0",
+  "description": "Pi extension: local hybrid SQLite+vector memory engine for pi coding agent (fork of semantic-memory-mcp)",
+  "license": "MIT",
+  "type": "module",
+  "main": "src/index.ts",
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-ai": "*",
+    "typebox": "*"
+  }
+}

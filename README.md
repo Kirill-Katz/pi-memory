@@ -26,6 +26,7 @@ server it serves JSON-lines requests over stdin/stdout to the TypeScript Pi exte
 ```
 engine/memory_engine.py       # SQLite + embeddings + hybrid search + JSON-lines worker/daemon
 engine/session_index.py       # automatic transcript indexer (sessions.db + message_fts)
+engine/maintenance.py         # memory health sweep (flags duplicates/conflicts/stale paths)
 engine/requirements.txt       # onnxruntime, sqlite-vec, tokenizers, numpy, huggingface_hub
 src/index.ts                  # Pi extension (tools, policy, lifecycle hooks)
 src/engine-client.ts          # Unix-socket client with daemon auto-start/reconnect
@@ -50,7 +51,11 @@ Runtime data lives in `~/.pi/agent/memory/`:
 
 Environment overrides: `PI_MEMORY_DIR`, `MEMORY_DB_PATH`, `PI_MEMORY_PYTHON`,
 `PI_MEMORY_SOCKET`, `PI_MEMORY_SESSIONS_DB`, `PI_MEMORY_SESSIONS_DIR`,
-`PI_MEMORY_SESSION_SCAN_MS` (daemon scan interval, default 30000).
+`PI_MEMORY_SESSION_SCAN_MS` (daemon scan interval, default 30000),
+`PI_MEMORY_MAINTENANCE_INTERVAL_MS` (default 1800000 = 30 min),
+`PI_MEMORY_TTL_DAYS` (default `user=365,memory=90,project=30,failure=90`),
+`PI_MEMORY_DUPLICATE_THRESHOLD` (0.95), `PI_MEMORY_NEAR_DUPLICATE_THRESHOLD` (0.87),
+`PI_MEMORY_CONFLICT_THRESHOLD` (0.72).
 
 ## Shared daemon
 
@@ -75,6 +80,26 @@ the `.jsonl` transcripts under `~/.pi/agent/sessions/` automatically:
 - **Manual/CLI**: `memory_engine.py --index-sessions` (incremental) and
   `memory_engine.py --reindex-sessions` (rebuild from every transcript on disk).
 - **Engine op**: `{"op": "index_sessions", "session_file"?: path}` (used by the hooks).
+
+## Memory maintenance flags
+
+The shared daemon also runs a maintenance sweep every 30 minutes (and on startup),
+plus on demand via `memory_engine.py --maintenance` or `{"op": "run_maintenance"}`.
+It **only marks** notes — it never edits or deletes content:
+
+- `notes` columns: `status` (`active` | `flagged`), `last_verified_at` (set on
+  store/update and backfilled from `created_at`), `duplicate_of` (best duplicate
+  peer id), `conflict_with` (JSON array of conflicting/superseding note ids).
+- `memory_flags` rows: `kind` = `duplicate` | `near_duplicate` (cosine similarity
+  of corpus-centered note embeddings), `contradiction` (similar pair with
+  polarity/negation mismatch, opposite terms, or differing literal values),
+  `superseded` (older note of a similar pair with a newer created date),
+  `stale` (`last_verified_at` exceeds the target's TTL), `missing_path`
+  (`~/...`, `/Users/...`, `/home/...` or `/opt/...` path in the note does not
+  exist). Each flag stores `peer_note_id`, `detail`, `detected_at`.
+- `memory_maintenance_runs` records the latest sweep summary; `memory_status()`
+  exposes `status_counts`, `flagged_notes`, `flags_by_kind` and `last_maintenance`.
+- `memory_update` clears a note's flags and refreshes `last_verified_at`.
 
 ## Migrating from pi-hermes-memory
 
@@ -109,7 +134,8 @@ engine/memory_engine.py --worker        # JSON-lines worker (legacy per-session 
 engine/memory_engine.py --daemon        # shared daemon on ~/.pi/agent/memory/engine.sock
 engine/memory_engine.py --index-sessions    # incremental transcript scan
 engine/memory_engine.py --reindex-sessions  # rebuild sessions.db from all transcripts
-~/.pi/agent/memory/venv/bin/python -m unittest tests.test_shared_daemon tests.test_session_index
+engine/memory_engine.py --maintenance       # run the flag sweep once
+~/.pi/agent/memory/venv/bin/python -m unittest tests.test_shared_daemon tests.test_session_index tests.test_maintenance
 node --test tests/engine-client.test.mjs
 python3 -m pytest tests                 # note length guard tests (requires pytest)
 ```

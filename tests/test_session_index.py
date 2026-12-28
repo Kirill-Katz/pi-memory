@@ -409,6 +409,7 @@ class DaemonScannerIntegrationTests(unittest.TestCase):
                 "PI_MEMORY_SESSIONS_DIR": str(self.sessions_dir),
                 "PI_MEMORY_SESSIONS_DB": str(self.sessions_db),
                 "PI_MEMORY_SESSION_SCAN_MS": "100",
+                "PI_MEMORY_MAINTENANCE_INTERVAL_MS": "60000",
                 "MEMORY_SYNONYMS": "0",
                 "PYTHONDONTWRITEBYTECODE": "1",
             }

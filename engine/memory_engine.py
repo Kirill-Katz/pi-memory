@@ -39,6 +39,7 @@ _ENGINE_DIR = str(Path(__file__).resolve().parent)
 if _ENGINE_DIR not in sys.path:
     sys.path.insert(0, _ENGINE_DIR)
 import session_index as _session_index
+import maintenance as _maintenance
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -383,6 +384,7 @@ def _init_db():
 
             CREATE INDEX IF NOT EXISTS idx_notes_created_at ON notes(created_at);
         """)
+        _maintenance.ensure_schema(db)
         # Migrate databases created before the derived key column existed:
         # notes and notes_fts both need it, else startup and memory_store
         # crash with "no such column: key"
@@ -476,8 +478,9 @@ def memory_store(content: str, tags: str = "", source: str = "", created_at: str
 
     with closing(_get_db()) as db:
         cur = db.execute(
-            "INSERT INTO notes (content, tags, source, created_at, key) VALUES (?, ?, ?, ?, ?)",
-            (content, tags, source, now, key_val),
+            "INSERT INTO notes (content, tags, source, created_at, key, status, last_verified_at, duplicate_of, conflict_with) "
+            "VALUES (?, ?, ?, ?, ?, 'active', ?, NULL, '[]')",
+            (content, tags, source, now, key_val, now),
         )
         note_id = cur.lastrowid
 
@@ -492,7 +495,15 @@ def memory_store(content: str, tags: str = "", source: str = "", created_at: str
 
         db.commit()
 
-    result = {"id": note_id, "content": content, "tags": tags, "source": source, "created_at": now}
+    result = {
+        "id": note_id,
+        "content": content,
+        "tags": tags,
+        "source": source,
+        "created_at": now,
+        "status": "active",
+        "last_verified_at": now,
+    }
     if len(content) > _NOTE_SOFT_CHARS:
         result["warning"] = _note_soft_warning(len(content))
     return result
@@ -542,13 +553,24 @@ def memory_update(note_id: int, content: str | None = None, tags: str | None = N
             )
             _reembed_note_chunks(db, note_id, new_content)
 
+        verified_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         db.execute(
-            "UPDATE notes SET content = ?, tags = ?, source = ?, key = ? WHERE id = ?",
-            (new_content, new_tags, new_source, new_key, note_id),
+            "UPDATE notes SET content = ?, tags = ?, source = ?, key = ?, status = 'active', "
+            "last_verified_at = ?, duplicate_of = NULL, conflict_with = '[]' WHERE id = ?",
+            (new_content, new_tags, new_source, new_key, verified_at, note_id),
         )
+        db.execute("DELETE FROM memory_flags WHERE note_id = ?", (note_id,))
         db.commit()
 
-    result = {"id": note_id, "content": new_content, "tags": new_tags, "source": new_source, "created_at": row["created_at"]}
+    result = {
+        "id": note_id,
+        "content": new_content,
+        "tags": new_tags,
+        "source": new_source,
+        "created_at": row["created_at"],
+        "status": "active",
+        "last_verified_at": verified_at,
+    }
     if len(new_content) > _NOTE_SOFT_CHARS:
         result["warning"] = _note_soft_warning(len(new_content))
     return result
@@ -661,7 +683,8 @@ def memory_search(query: str, k: int = 10, budget_tokens: int = 0) -> list[dict]
     with closing(_get_db()) as db:
         placeholders = ",".join("?" for _ in ranked)
         notes = db.execute(
-            f"SELECT id, content, tags, source, created_at FROM notes WHERE id IN ({placeholders})",
+            f"SELECT id, content, tags, source, created_at, status, last_verified_at, "
+            f"duplicate_of, conflict_with FROM notes WHERE id IN ({placeholders})",
             [rid for rid, _ in ranked],
         ).fetchall()
         best_chunk_map: dict[int, int] = {}
@@ -716,8 +739,25 @@ def memory_get(note_id: int) -> dict | None:
         The note ID.
     """
     with closing(_get_db()) as db:
-        row = db.execute("SELECT id, content, tags, source, created_at FROM notes WHERE id = ?", (note_id,)).fetchone()
-    return dict(row) if row else None
+        row = db.execute(
+            "SELECT id, content, tags, source, created_at, status, last_verified_at, "
+            "duplicate_of, conflict_with FROM notes WHERE id = ?",
+            (note_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        note = dict(row)
+        flags = db.execute(
+            "SELECT kind, peer_note_id, detail, detected_at FROM memory_flags "
+            "WHERE note_id = ? ORDER BY kind, peer_note_id",
+            (note_id,),
+        ).fetchall()
+    try:
+        note["conflict_with"] = json.loads(note.get("conflict_with") or "[]")
+    except Exception:
+        note["conflict_with"] = []
+    note["flags"] = [dict(flag) for flag in flags]
+    return note
 
 
 def memory_recent(limit: int = 20) -> list[dict]:
@@ -733,7 +773,8 @@ def memory_recent(limit: int = 20) -> list[dict]:
         limit = 20
     with closing(_get_db()) as db:
         rows = db.execute(
-            "SELECT id, content, tags, source, created_at FROM notes ORDER BY id DESC LIMIT ?",
+            "SELECT id, content, tags, source, created_at, status, last_verified_at, "
+            "duplicate_of, conflict_with FROM notes ORDER BY id DESC LIMIT ?",
             (limit,),
         ).fetchall()
     return [dict(r) for r in rows]
@@ -791,6 +832,32 @@ def memory_status() -> dict:
             "SELECT COUNT(DISTINCT note_id) AS c FROM note_chunks_map"
         ).fetchone()["c"]
         fts_count = db.execute("SELECT COUNT(*) AS c FROM notes_fts").fetchone()["c"]
+        status_counts = {
+            row["status"] or "active": row["c"]
+            for row in db.execute(
+                "SELECT status, COUNT(*) AS c FROM notes GROUP BY status"
+            )
+        }
+        flags_by_kind = {
+            row["kind"]: row["c"]
+            for row in db.execute(
+                "SELECT kind, COUNT(*) AS c FROM memory_flags GROUP BY kind"
+            )
+        }
+        last_maintenance = None
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_maintenance_runs'"
+        ).fetchone():
+            run = db.execute(
+                "SELECT run_at, duration_ms, notes_scanned, flagged_notes, flags_total, details "
+                "FROM memory_maintenance_runs ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if run is not None:
+                last_maintenance = dict(run)
+                try:
+                    last_maintenance["details"] = json.loads(last_maintenance.get("details") or "{}")
+                except Exception:
+                    last_maintenance["details"] = {}
         return {
             "total_notes": total,
             "embedded_notes": embedded,
@@ -798,6 +865,10 @@ def memory_status() -> dict:
             "chunk_entries": chunk_count,
             "fts_entries": fts_count,
             "legacy_fullnote_vectors": legacy_vec,
+            "status_counts": status_counts,
+            "flagged_notes": status_counts.get("flagged", 0),
+            "flags_by_kind": flags_by_kind,
+            "last_maintenance": last_maintenance,
             "db_path": str(DB_PATH),
         }
 
@@ -815,7 +886,8 @@ def memory_find(text: str, tags_any: list[str] | None = None, limit: int = 5) ->
     where = " AND ".join(clauses)
     with closing(_get_db()) as db:
         rows = db.execute(
-            f"SELECT id, content, tags, source, created_at FROM notes WHERE {where} "
+            f"SELECT id, content, tags, source, created_at, status, last_verified_at, "
+            f"duplicate_of, conflict_with FROM notes WHERE {where} "
             "ORDER BY LENGTH(content) ASC, id DESC LIMIT ?",
             (*params, limit),
         ).fetchall()
@@ -826,7 +898,8 @@ def memory_find_exact(content: str) -> dict | None:
     """Return an existing note with identical trimmed content, if any."""
     with closing(_get_db()) as db:
         row = db.execute(
-            "SELECT id, content, tags, source, created_at FROM notes "
+            "SELECT id, content, tags, source, created_at, status, last_verified_at, "
+            "duplicate_of, conflict_with FROM notes "
             "WHERE TRIM(content) = TRIM(?) LIMIT 1",
             (content,),
         ).fetchone()
@@ -883,6 +956,8 @@ def _dispatch(request: dict) -> object:
     op = request.get("op")
     if op == "index_sessions":
         return _session_index.scan_sessions(session_file=request.get("session_file"))
+    if op == "run_maintenance":
+        return _maintenance.run_maintenance(db_path=DB_PATH)
     if op == "status":
         return memory_status()
     if op == "store":
@@ -1005,6 +1080,16 @@ def _session_scanner_loop(stop_event: threading.Event) -> None:
             return
 
 
+def _maintenance_loop(stop_event: threading.Event) -> None:
+    while True:
+        try:
+            _maintenance.run_maintenance(db_path=DB_PATH)
+        except Exception as exc:
+            print(f"memory maintenance error: {exc}", file=sys.stderr, flush=True)
+        if stop_event.wait(_maintenance.interval_seconds()):
+            return
+
+
 def daemon_main() -> None:
     SOCKET_PATH.parent.mkdir(parents=True, exist_ok=True)
     lock_path = Path(str(SOCKET_PATH) + ".lock")
@@ -1037,6 +1122,12 @@ def daemon_main() -> None:
         target=_session_scanner_loop,
         args=(stop_scanner,),
         name="session-indexer",
+        daemon=True,
+    ).start()
+    threading.Thread(
+        target=_maintenance_loop,
+        args=(stop_scanner,),
+        name="memory-maintenance",
         daemon=True,
     ).start()
 
@@ -1075,8 +1166,11 @@ def main() -> None:
     if "--reindex-sessions" in sys.argv:
         print(json.dumps(_session_index.reindex_all(), ensure_ascii=False))
         return
+    if "--maintenance" in sys.argv:
+        print(json.dumps(_maintenance.run_maintenance(db_path=DB_PATH), ensure_ascii=False))
+        return
     print(
-        "usage: memory_engine.py --worker | --daemon | --index-sessions | --reindex-sessions",
+        "usage: memory_engine.py --worker | --daemon | --index-sessions | --reindex-sessions | --maintenance",
         file=sys.stderr,
     )
     raise SystemExit(2)

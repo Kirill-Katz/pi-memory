@@ -10,7 +10,7 @@
   },
   "scripts": {
     "test:client": "node --test tests/engine-client.test.mjs",
-    "test:engine": "python -m unittest tests.test_shared_daemon tests.test_session_index"
+    "test:engine": "python -m unittest tests.test_shared_daemon tests.test_session_index tests.test_maintenance"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

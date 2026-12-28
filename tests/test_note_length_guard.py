@@ -22,7 +22,19 @@ CREATE TABLE notes (
     tags TEXT,
     source TEXT,
     created_at TEXT,
-    "key" TEXT
+    "key" TEXT,
+    status TEXT DEFAULT 'active',
+    last_verified_at TEXT,
+    duplicate_of INTEGER,
+    conflict_with TEXT DEFAULT '[]'
+);
+CREATE TABLE memory_flags (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    note_id INTEGER,
+    kind TEXT,
+    peer_note_id INTEGER,
+    detail TEXT,
+    detected_at TEXT
 );
 CREATE VIRTUAL TABLE notes_fts USING fts5(content, key);
 """

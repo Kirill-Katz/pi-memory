@@ -134,6 +134,7 @@ class SharedDaemonTestBase(unittest.TestCase):
         env["PI_MEMORY_SOCKET"] = str(self.tmp / socket_name)
         env["PI_MEMORY_SESSIONS_DIR"] = str(self.tmp / "sessions")
         env["PI_MEMORY_SESSION_SCAN_MS"] = "60000"
+        env["PI_MEMORY_MAINTENANCE_INTERVAL_MS"] = "60000"
         env["MEMORY_SYNONYMS"] = "0"
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         return env
@@ -241,11 +242,28 @@ class WorkerAndDaemonParityTests(SharedDaemonTestBase):
         self.start_daemon(daemon_env)
         daemon_responses = self.daemon_requests(Path(daemon_env["PI_MEMORY_SOCKET"]), _bash_requests())
 
-        # db_path is the only field that legitimately differs between the
-        # two isolated databases; normalize it before comparing everything.
+        # db_path and wall-clock verification timestamps legitimately differ
+        # between the two isolated runs; normalize them before comparing.
+        def scrub(value):
+            if isinstance(value, dict):
+                result = {}
+                for key, item in value.items():
+                    if key == "last_verified_at" and item:
+                        result[key] = "<TS>"
+                    elif key == "last_maintenance":
+                        # The daemon runs a maintenance sweep on startup; the
+                        # legacy worker mode does not. Not part of protocol parity.
+                        result[key] = "<MAINT>"
+                    else:
+                        result[key] = scrub(item)
+                return result
+            if isinstance(value, list):
+                return [scrub(item) for item in value]
+            return value
+
         def normalize(responses, db_path):
             text = json.dumps(responses).replace(db_path, "<DB>")
-            return json.loads(text)
+            return scrub(json.loads(text))
 
         self.assertEqual(
             normalize(daemon_responses, daemon_env["MEMORY_DB_PATH"]),

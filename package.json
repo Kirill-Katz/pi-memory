@@ -8,6 +8,10 @@
   "pi": {
     "extensions": ["./src/index.ts"]
   },
+  "scripts": {
+    "test:client": "node --test tests/engine-client.test.mjs",
+    "test:engine": "python -m unittest discover -s tests -p 'test_shared_daemon.py'"
+  },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-ai": "*",

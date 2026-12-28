@@ -5,16 +5,20 @@ Memory engine — ONNX embeddings + SQLite (sqlite-vec + FTS5).
 Hybrid search (vector + full-text) via Reciprocal Rank Fusion (RRF).
 Multilingual embeddings via Xenova/multilingual-e5-small (quantized ONNX).
 
-Run with --worker to serve JSON-lines requests on stdin/stdout for the Pi
-extension (ops: status, store, update, search, get, recent, delete, find,
+Run with --worker to serve JSON-lines requests on stdin/stdout, or with
+--daemon to serve the same JSON-lines protocol over a Unix domain socket
+(PI_MEMORY_SOCKET, default ~/.pi/agent/memory/engine.sock) shared by all Pi
+sessions (ops: status, store, update, search, get, recent, delete, find,
 find_exact).
 """
 
+import fcntl
 import hashlib
 import html
 import json
 import os
 import re
+import signal
 import socket
 import sqlite3
 import sys
@@ -34,11 +38,13 @@ from tokenizers import Tokenizer
 # ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------
+MEMORY_ROOT = Path(os.environ.get("PI_MEMORY_DIR", str(Path.home() / ".pi" / "agent" / "memory")))
 MODEL_DIR = Path(os.environ.get(
     "MEMORY_MODEL_DIR", str(Path.home() / ".pi" / "agent" / "memory" / "models" / "multilingual-e5-small")))
 MODEL_PATH = MODEL_DIR / "model_quantized.onnx"
 TOKENIZER_PATH = MODEL_DIR / "tokenizer.json"
 DB_PATH = Path(os.environ.get("MEMORY_DB_PATH", str(Path.home() / ".pi" / "agent" / "memory" / "memory.db")))
+SOCKET_PATH = Path(os.environ.get("PI_MEMORY_SOCKET", str(MEMORY_ROOT / "engine.sock")))
 
 # ---------------------------------------------------------------------------
 # Embedding helpers
@@ -912,6 +918,14 @@ def _dispatch(request: dict) -> object:
     raise ValueError(f"unknown op: {op}")
 
 
+def _handle_line(request_id, request) -> dict:
+    try:
+        result = _dispatch(request)
+        return {"id": request_id, "result": result}
+    except Exception as exc:
+        return {"id": request_id, "error": str(exc)}
+
+
 def worker_main() -> None:
     _init_db()
     _ensure_embedder()
@@ -924,19 +938,112 @@ def worker_main() -> None:
         except Exception as exc:
             print(json.dumps({"id": None, "error": f"bad request: {exc}"}), flush=True)
             continue
-        request_id = request.get("id")
+        response = _handle_line(request.get("id"), request)
+        print(json.dumps(response, ensure_ascii=False), flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Shared daemon (one model + DB per user, many Pi sessions)
+# ---------------------------------------------------------------------------
+_dispatch_lock = threading.Lock()
+
+
+def _socket_live(path: Path) -> bool:
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    probe.settimeout(0.3)
+    try:
+        probe.connect(str(path))
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
+def _serve_connection(conn: socket.socket) -> None:
+    try:
+        reader = conn.makefile("rb")
+        for raw in reader:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                request = json.loads(line)
+            except Exception as exc:
+                response = {"id": None, "error": f"bad request: {exc}"}
+            else:
+                with _dispatch_lock:
+                    response = _handle_line(request.get("id"), request)
+            payload = (json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8")
+            try:
+                conn.sendall(payload)
+            except OSError:
+                break
+    except OSError:
+        pass
+    finally:
         try:
-            result = _dispatch(request)
-            print(json.dumps({"id": request_id, "result": result}, ensure_ascii=False), flush=True)
-        except Exception as exc:
-            print(json.dumps({"id": request_id, "error": str(exc)}, ensure_ascii=False), flush=True)
+            conn.close()
+        except OSError:
+            pass
+
+
+def daemon_main() -> None:
+    SOCKET_PATH.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = Path(str(SOCKET_PATH) + ".lock")
+    with open(lock_path, "w") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            if _socket_live(SOCKET_PATH):
+                # Another daemon already serves this socket.
+                return
+            try:
+                SOCKET_PATH.unlink()
+            except FileNotFoundError:
+                pass
+            _init_db()
+            _ensure_embedder()
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                server.bind(str(SOCKET_PATH))
+            except OSError:
+                # Lost a startup race; another daemon bound first.
+                server.close()
+                return
+            os.chmod(SOCKET_PATH, 0o600)
+            server.listen(16)
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+    def _shutdown(signum, frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+    try:
+        while True:
+            conn, _ = server.accept()
+            threading.Thread(
+                target=_serve_connection, args=(conn,), daemon=True
+            ).start()
+    except (KeyboardInterrupt, SystemExit):
+        pass
+    finally:
+        server.close()
+        try:
+            SOCKET_PATH.unlink()
+        except OSError:
+            pass
 
 
 def main() -> None:
     if "--worker" in sys.argv:
         worker_main()
         return
-    print("usage: memory_engine.py --worker", file=sys.stderr)
+    if "--daemon" in sys.argv:
+        daemon_main()
+        return
+    print("usage: memory_engine.py --worker | --daemon", file=sys.stderr)
     raise SystemExit(2)
 
 

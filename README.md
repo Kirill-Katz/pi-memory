@@ -23,9 +23,10 @@ server it serves JSON-lines requests over stdin/stdout to the TypeScript Pi exte
 ## Layout
 
 ```
-engine/memory_engine.py       # SQLite + embeddings + hybrid search + JSON-lines worker
+engine/memory_engine.py       # SQLite + embeddings + hybrid search + JSON-lines worker/daemon
 engine/requirements.txt       # onnxruntime, sqlite-vec, tokenizers, numpy, huggingface_hub
-src/index.ts                  # Pi extension (tools, policy, worker client)
+src/index.ts                  # Pi extension (tools, policy)
+src/engine-client.ts          # Unix-socket client with daemon auto-start/reconnect
 scripts/setup-engine.sh       # creates ~/.pi/agent/memory/venv and downloads the 113 MB model
 scripts/import_hermes.py      # one-off migration from pi-hermes-memory files
 synonyms.json                 # query-expansion synonyms (copied to ~/.pi/agent/memory/)
@@ -42,10 +43,19 @@ pi install git:github.com/Kirill-Katz/pi-memory
 ```
 
 Runtime data lives in `~/.pi/agent/memory/`:
-`memory.db`, `models/multilingual-e5-small/`, `venv/`, `synonyms.json`, `sessions.db`.
+`memory.db`, `models/multilingual-e5-small/`, `venv/`, `synonyms.json`, `sessions.db`,
+`engine.sock`, `engine-daemon.log`.
 
 Environment overrides: `PI_MEMORY_DIR`, `MEMORY_DB_PATH`, `PI_MEMORY_PYTHON`,
-`PI_MEMORY_SESSIONS_DB`.
+`PI_MEMORY_SOCKET`, `PI_MEMORY_SESSIONS_DB`.
+
+## Shared daemon
+
+All Pi sessions share one memory engine process: the first `memory_*` tool call starts
+`engine/memory_engine.py --daemon` detached and binds a `0600` Unix socket at
+`~/.pi/agent/memory/engine.sock`. Clients reconnect automatically if the daemon restarts;
+`session_shutdown` only closes the client socket. The protocol is the same JSON-lines
+format as the legacy `--worker` mode (which is still supported).
 
 ## Migrating from pi-hermes-memory
 
@@ -76,8 +86,11 @@ Commands: `/memory-status`.
 ## Development
 
 ```bash
-engine/memory_engine.py --worker        # JSON-lines worker (run with engine venv python)
-python3 -m pytest tests                 # note length guard tests
+engine/memory_engine.py --worker        # JSON-lines worker (legacy per-session mode)
+engine/memory_engine.py --daemon        # shared daemon on ~/.pi/agent/memory/engine.sock
+~/.pi/agent/memory/venv/bin/python -m unittest discover -s tests -p "test_shared_daemon.py"
+node --test tests/engine-client.test.mjs
+python3 -m pytest tests                 # note length guard tests (requires pytest)
 ```
 
 ## License

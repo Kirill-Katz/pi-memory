@@ -1,7 +1,5 @@
-import {spawn, type ChildProcessWithoutNullStreams} from 'node:child_process';
 import {
   existsSync,
-  mkdirSync,
   readFileSync,
   readdirSync,
   rmSync,
@@ -17,6 +15,8 @@ import type {ExtensionAPI} from '@earendil-works/pi-coding-agent';
 import {StringEnum} from '@earendil-works/pi-ai';
 import {Type} from 'typebox';
 
+import {EngineClient} from './engine-client.ts';
+
 const HOME = process.env.HOME ?? homedir();
 const MEMORY_ROOT = process.env.PI_MEMORY_DIR ?? path.join(HOME, '.pi', 'agent', 'memory');
 const DB_PATH = process.env.MEMORY_DB_PATH ?? path.join(MEMORY_ROOT, 'memory.db');
@@ -27,6 +27,8 @@ const ENGINE_SCRIPT = path.join(
   'memory_engine.py'
 );
 const PYTHON = process.env.PI_MEMORY_PYTHON ?? path.join(MEMORY_ROOT, 'venv', 'bin', 'python');
+const SOCKET_PATH = process.env.PI_MEMORY_SOCKET ?? path.join(MEMORY_ROOT, 'engine.sock');
+const DAEMON_LOG = path.join(MEMORY_ROOT, 'engine-daemon.log');
 const GLOBAL_SKILLS_DIR = path.join(HOME, '.pi', 'agent', 'skills');
 
 function sessionsDbPath(): string {
@@ -38,123 +40,14 @@ function sessionsDbPath(): string {
   return own;
 }
 
-interface PendingRequest {
-  resolve: (value: any) => void;
-  reject: (error: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
-}
-
-class EngineClient {
-  private proc: ChildProcessWithoutNullStreams | null = null;
-  private buffer = '';
-  private nextId = 1;
-  private pending = new Map<number, PendingRequest>();
-  private stderr = '';
-
-  private spawnWorker(): ChildProcessWithoutNullStreams {
-    if (!existsSync(PYTHON)) {
-      throw new Error(`Python not found at ${PYTHON}. Run scripts/setup-engine.sh to install the engine venv.`);
-    }
-    if (!existsSync(ENGINE_SCRIPT)) {
-      throw new Error(`Engine script not found at ${ENGINE_SCRIPT}`);
-    }
-    const proc = spawn(PYTHON, [ENGINE_SCRIPT, '--worker'], {
-      env: {...process.env, MEMORY_DB_PATH: DB_PATH},
-      stdio: ['pipe', 'pipe', 'pipe']
-    });
-    this.stderr = '';
-    proc.stderr.on('data', (chunk: Buffer) => {
-      this.stderr = `${this.stderr}${String(chunk)}`.slice(-4000);
-    });
-    proc.stdout.on('data', (chunk: Buffer) => {
-      this.buffer += String(chunk);
-      let index: number;
-      while ((index = this.buffer.indexOf('\n')) >= 0) {
-        const line = this.buffer.slice(0, index).trim();
-        this.buffer = this.buffer.slice(index + 1);
-        if (!line) continue;
-        let message: any;
-        try {
-          message = JSON.parse(line);
-        } catch {
-          continue;
-        }
-        const request = this.pending.get(message.id);
-        if (!request) continue;
-        this.pending.delete(message.id);
-        clearTimeout(request.timer);
-        if (message.error) request.reject(new Error(message.error));
-        else request.resolve(message.result);
-      }
-    });
-    proc.on('error', error => this.failAll(error));
-    proc.on('exit', () => {
-      this.proc = null;
-      this.failAll(new Error(`memory engine exited: ${this.stderr.trim().slice(-500)}`));
-    });
-    return proc;
-  }
-
-  private failAll(error: Error): void {
-    for (const request of this.pending.values()) {
-      clearTimeout(request.timer);
-      request.reject(error);
-    }
-    this.pending.clear();
-  }
-
-  call<T = any>(op: string, payload: Record<string, unknown> = {}, timeoutMs = 180000): Promise<T> {
-    if (!this.proc || this.proc.exitCode !== null) {
-      this.proc = this.spawnWorker();
-    }
-    const proc = this.proc;
-    const id = this.nextId++;
-    return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`memory engine timeout after ${timeoutMs}ms for op=${op}`));
-      }, timeoutMs);
-      this.pending.set(id, {resolve, reject, timer});
-      proc.stdin.write(`${JSON.stringify({id, op, ...payload})}\n`, error => {
-        if (!error) return;
-        const request = this.pending.get(id);
-        if (request) {
-          this.pending.delete(id);
-          clearTimeout(request.timer);
-          request.reject(error);
-        }
-      });
-    });
-  }
-
-  async stop(): Promise<void> {
-    const proc = this.proc;
-    this.proc = null;
-    if (!proc || proc.exitCode !== null) return;
-    try {
-      proc.stdin.write(JSON.stringify({id: 0, op: 'quit'}) + '\n');
-      proc.stdin.end();
-    } catch {
-      /* ignore */
-    }
-    await new Promise<void>(resolve => {
-      const timer = setTimeout(() => {
-        try {
-          proc.kill('SIGTERM');
-        } catch {
-          /* ignore */
-        }
-        resolve();
-      }, 1500);
-      proc.once('exit', () => {
-        clearTimeout(timer);
-        resolve();
-      });
-    });
-  }
-}
-
-const engine = new EngineClient();
+const engine = new EngineClient({
+  memoryRoot: MEMORY_ROOT,
+  dbPath: DB_PATH,
+  pythonPath: PYTHON,
+  engineScript: ENGINE_SCRIPT,
+  socketPath: SOCKET_PATH,
+  daemonLog: DAEMON_LOG
+});
 
 function projectNameFor(cwd?: string): string {
   if (!cwd) return '';

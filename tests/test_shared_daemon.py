@@ -132,6 +132,8 @@ class SharedDaemonTestBase(unittest.TestCase):
         env["PI_MEMORY_DIR"] = str(self.tmp)
         env["MEMORY_DB_PATH"] = str(self.tmp / db_name)
         env["PI_MEMORY_SOCKET"] = str(self.tmp / socket_name)
+        env["PI_MEMORY_SESSIONS_DIR"] = str(self.tmp / "sessions")
+        env["PI_MEMORY_SESSION_SCAN_MS"] = "60000"
         env["MEMORY_SYNONYMS"] = "0"
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         return env

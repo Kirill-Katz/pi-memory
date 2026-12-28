@@ -18,14 +18,16 @@ server it serves JSON-lines requests over stdin/stdout to the TypeScript Pi exte
 - Targets: `user`, `memory` (global), `project` (current repo), `failure` (categorized lessons:
   `failure`, `correction`, `insight`, `preference`, `convention`, `tool-quirk`).
 - Skills live in Pi's native skills directories (`~/.pi/agent/skills`, `<repo>/.agents/skills`).
-- `session_search` queries the existing session index (`sessions.db`).
+- `session_search` queries an automatically maintained transcript index (`sessions.db`); see
+  [Session indexing](#session-indexing).
 
 ## Layout
 
 ```
 engine/memory_engine.py       # SQLite + embeddings + hybrid search + JSON-lines worker/daemon
+engine/session_index.py       # automatic transcript indexer (sessions.db + message_fts)
 engine/requirements.txt       # onnxruntime, sqlite-vec, tokenizers, numpy, huggingface_hub
-src/index.ts                  # Pi extension (tools, policy)
+src/index.ts                  # Pi extension (tools, policy, lifecycle hooks)
 src/engine-client.ts          # Unix-socket client with daemon auto-start/reconnect
 scripts/setup-engine.sh       # creates ~/.pi/agent/memory/venv and downloads the 113 MB model
 scripts/import_hermes.py      # one-off migration from pi-hermes-memory files
@@ -47,7 +49,8 @@ Runtime data lives in `~/.pi/agent/memory/`:
 `engine.sock`, `engine-daemon.log`.
 
 Environment overrides: `PI_MEMORY_DIR`, `MEMORY_DB_PATH`, `PI_MEMORY_PYTHON`,
-`PI_MEMORY_SOCKET`, `PI_MEMORY_SESSIONS_DB`.
+`PI_MEMORY_SOCKET`, `PI_MEMORY_SESSIONS_DB`, `PI_MEMORY_SESSIONS_DIR`,
+`PI_MEMORY_SESSION_SCAN_MS` (daemon scan interval, default 30000).
 
 ## Shared daemon
 
@@ -56,6 +59,22 @@ All Pi sessions share one memory engine process: the first `memory_*` tool call 
 `~/.pi/agent/memory/engine.sock`. Clients reconnect automatically if the daemon restarts;
 `session_shutdown` only closes the client socket. The protocol is the same JSON-lines
 format as the legacy `--worker` mode (which is still supported).
+
+## Session indexing
+
+`sessions.db` (`sessions`, `messages`, `session_files` + `message_fts`) is kept in sync with
+the `.jsonl` transcripts under `~/.pi/agent/sessions/` automatically:
+
+- **Daemon background scanner** — the shared daemon scans transcripts every 30 s and on
+  startup, incrementally indexing only appended complete lines (byte offset + header hash
+  tracked in `session_files.projection`). Rewritten/truncated or legacy-indexed files are
+  re-parsed from scratch; deleted files are pruned. `subagent-artifacts/` transcripts are
+  skipped, nested `run-0/session.jsonl` subagent sessions are included.
+- **Extension hooks** — `session_start` triggers a catch-up scan; `agent_settled` indexes the
+  current transcript right away; `session_shutdown` flushes it before closing the client.
+- **Manual/CLI**: `memory_engine.py --index-sessions` (incremental) and
+  `memory_engine.py --reindex-sessions` (rebuild from every transcript on disk).
+- **Engine op**: `{"op": "index_sessions", "session_file"?: path}` (used by the hooks).
 
 ## Migrating from pi-hermes-memory
 
@@ -88,7 +107,9 @@ Commands: `/memory-status`.
 ```bash
 engine/memory_engine.py --worker        # JSON-lines worker (legacy per-session mode)
 engine/memory_engine.py --daemon        # shared daemon on ~/.pi/agent/memory/engine.sock
-~/.pi/agent/memory/venv/bin/python -m unittest discover -s tests -p "test_shared_daemon.py"
+engine/memory_engine.py --index-sessions    # incremental transcript scan
+engine/memory_engine.py --reindex-sessions  # rebuild sessions.db from all transcripts
+~/.pi/agent/memory/venv/bin/python -m unittest tests.test_shared_daemon tests.test_session_index
 node --test tests/engine-client.test.mjs
 python3 -m pytest tests                 # note length guard tests (requires pytest)
 ```

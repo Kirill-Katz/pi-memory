@@ -35,6 +35,11 @@ import onnxruntime as ort
 import sqlite_vec
 from tokenizers import Tokenizer
 
+_ENGINE_DIR = str(Path(__file__).resolve().parent)
+if _ENGINE_DIR not in sys.path:
+    sys.path.insert(0, _ENGINE_DIR)
+import session_index as _session_index
+
 # ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------
@@ -876,6 +881,8 @@ def memory_search_filtered(
 
 def _dispatch(request: dict) -> object:
     op = request.get("op")
+    if op == "index_sessions":
+        return _session_index.scan_sessions(session_file=request.get("session_file"))
     if op == "status":
         return memory_status()
     if op == "store":
@@ -988,6 +995,16 @@ def _serve_connection(conn: socket.socket) -> None:
             pass
 
 
+def _session_scanner_loop(stop_event: threading.Event) -> None:
+    while True:
+        try:
+            _session_index.scan_sessions()
+        except Exception as exc:
+            print(f"session indexer error: {exc}", file=sys.stderr, flush=True)
+        if stop_event.wait(_session_index.scan_interval_seconds()):
+            return
+
+
 def daemon_main() -> None:
     SOCKET_PATH.parent.mkdir(parents=True, exist_ok=True)
     lock_path = Path(str(SOCKET_PATH) + ".lock")
@@ -1015,6 +1032,14 @@ def daemon_main() -> None:
         finally:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
+    stop_scanner = threading.Event()
+    threading.Thread(
+        target=_session_scanner_loop,
+        args=(stop_scanner,),
+        name="session-indexer",
+        daemon=True,
+    ).start()
+
     def _shutdown(signum, frame):
         raise SystemExit(0)
 
@@ -1029,6 +1054,7 @@ def daemon_main() -> None:
     except (KeyboardInterrupt, SystemExit):
         pass
     finally:
+        stop_scanner.set()
         server.close()
         try:
             SOCKET_PATH.unlink()
@@ -1043,7 +1069,16 @@ def main() -> None:
     if "--daemon" in sys.argv:
         daemon_main()
         return
-    print("usage: memory_engine.py --worker | --daemon", file=sys.stderr)
+    if "--index-sessions" in sys.argv:
+        print(json.dumps(_session_index.scan_sessions(), ensure_ascii=False))
+        return
+    if "--reindex-sessions" in sys.argv:
+        print(json.dumps(_session_index.reindex_all(), ensure_ascii=False))
+        return
+    print(
+        "usage: memory_engine.py --worker | --daemon | --index-sessions | --reindex-sessions",
+        file=sys.stderr,
+    )
     raise SystemExit(2)
 
 

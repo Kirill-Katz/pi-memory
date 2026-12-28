@@ -877,7 +877,33 @@ export default function (pi: ExtensionAPI): void {
     }
   });
 
-  pi.on('session_shutdown', async () => {
+  function currentSessionFile(ctx: any): string | null {
+    const file = ctx?.sessionManager?.getSessionFile?.();
+    return typeof file === 'string' && file.length > 0 ? file : null;
+  }
+
+  function triggerSessionIndex(sessionFile?: string | null): void {
+    const payload = sessionFile ? {session_file: sessionFile} : {};
+    void engine.call('index_sessions', payload, 15000).catch(() => {});
+  }
+
+  pi.on('session_start', async (_event: any, ctx: any) => {
+    triggerSessionIndex();
+  });
+
+  pi.on('agent_settled', async (_event: any, ctx: any) => {
+    triggerSessionIndex(currentSessionFile(ctx));
+  });
+
+  pi.on('session_shutdown', async (_event: any, ctx: any) => {
+    const file = currentSessionFile(ctx);
+    if (file) {
+      try {
+        await engine.call('index_sessions', {session_file: file}, 5000);
+      } catch {
+        /* best effort */
+      }
+    }
     await engine.stop();
   });
 }
